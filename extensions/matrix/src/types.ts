@@ -7,7 +7,7 @@ export type MatrixDmConfig = {
   enabled?: boolean;
   /** Direct message access policy (default: pairing). */
   policy?: DmPolicy;
-  /** Allowlist for DM senders (matrix user IDs or "*"). */
+  /** Allowlist for DM senders (matrix user IDs, localparts, or "*"). */
   allowFrom?: Array<string | number>;
 };
 
@@ -22,7 +22,7 @@ export type MatrixRoomConfig = {
   tools?: { allow?: string[]; deny?: string[] };
   /** If true, reply without mention requirements. */
   autoReply?: boolean;
-  /** Optional allowlist for room senders (matrix user IDs). */
+  /** Optional allowlist for room senders (user IDs or localparts). */
   users?: Array<string | number>;
   /** Optional skill filter for this room. */
   skills?: string[];
@@ -36,6 +36,36 @@ export type MatrixActionConfig = {
   pins?: boolean;
   memberInfo?: boolean;
   channelInfo?: boolean;
+};
+
+/** Per-account config overrides (used in channels.matrix.accounts). */
+export type MatrixAccountConfig = {
+  /** Optional display name for this account. */
+  name?: string;
+  /** If false, disable this account. Default: true. */
+  enabled?: boolean;
+  /** Matrix homeserver URL (defaults to base config homeserver). */
+  homeserver?: string;
+  /** Matrix user id (@user:server). */
+  userId?: string;
+  /** Matrix access token. */
+  accessToken?: string;
+  /** Matrix password (used only to fetch access token). */
+  password?: string;
+  /** Optional device name when logging in via password. */
+  deviceName?: string;
+  /** Initial sync limit for startup. */
+  initialSyncLimit?: number;
+  /** Enable end-to-end encryption (E2EE). */
+  encryption?: boolean;
+  /** Room config overrides for this account. */
+  groups?: Record<string, MatrixRoomConfig>;
+  /** Max outbound media size in MB. */
+  mediaMaxMb?: number;
+  /** Control reply threading (off|first|all). */
+  replyToMode?: ReplyToMode;
+  /** Thread reply mode (off|inbound|always). */
+  threadReplies?: "off" | "inbound" | "always";
 };
 
 export type MatrixConfig = {
@@ -53,7 +83,7 @@ export type MatrixConfig = {
   password?: string;
   /** Optional device name when logging in via password. */
   deviceName?: string;
-  /** Initial sync limit for startup (default: @vector-im/matrix-bot-sdk default). */
+  /** Initial sync limit for startup (default: matrix-bot-sdk default). */
   initialSyncLimit?: number;
   /** Enable end-to-end encryption (E2EE). Default: false. */
   encryption?: boolean;
@@ -61,7 +91,7 @@ export type MatrixConfig = {
   allowlistOnly?: boolean;
   /** Group message policy (default: allowlist). */
   groupPolicy?: GroupPolicy;
-  /** Allowlist for group senders (matrix user IDs). */
+  /** Allowlist for group senders (user IDs or localparts). */
   groupAllowFrom?: Array<string | number>;
   /** Control reply threading when reply tags are present (off|first|all). */
   replyToMode?: ReplyToMode;
@@ -71,8 +101,6 @@ export type MatrixConfig = {
   textChunkLimit?: number;
   /** Chunking mode: "length" (default) splits by size; "newline" splits on every newline. */
   chunkMode?: "length" | "newline";
-  /** Outbound response prefix override for this channel/account. */
-  responsePrefix?: string;
   /** Max outbound media size in MB. */
   mediaMaxMb?: number;
   /** Auto-join invites (always|allowlist|off). Default: always. */
@@ -81,17 +109,38 @@ export type MatrixConfig = {
   autoJoinAllowlist?: Array<string | number>;
   /** Direct message policy + allowlist overrides. */
   dm?: MatrixDmConfig;
-  /** Room config allowlist keyed by room ID or alias (names resolved to IDs when possible). */
+  /** Room config allowlist keyed by room ID, alias, or name. */
   groups?: Record<string, MatrixRoomConfig>;
-  /** Room config allowlist keyed by room ID or alias. Legacy; use groups. */
+  /** Room config allowlist keyed by room ID, alias, or name. Legacy; use groups. */
   rooms?: Record<string, MatrixRoomConfig>;
   /** Per-action tool gating (default: true for all). */
   actions?: MatrixActionConfig;
+  /** Named accounts for multi-bot operation. */
+  accounts?: Record<string, MatrixAccountConfig>;
 };
 
 export type CoreConfig = {
   channels?: {
     matrix?: MatrixConfig;
+    defaults?: { groupPolicy?: GroupPolicy; [key: string]: unknown };
   };
+  session?: {
+    dmScope?: string;
+    identityLinks?: Record<string, string[]>;
+    store?: unknown;
+    [key: string]: unknown;
+  };
+  bindings?: Array<{
+    agentId: string;
+    match?: {
+      channel?: string;
+      accountId?: string;
+      peer?: { kind?: string; id?: string };
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  }>;
+  messages?: { ackReaction?: string; ackReactionScope?: string; [key: string]: unknown };
+  agents?: { list?: Array<{ id: string; [key: string]: unknown }>; [key: string]: unknown };
   [key: string]: unknown;
 };

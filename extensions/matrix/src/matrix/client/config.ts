@@ -1,4 +1,5 @@
 import { MatrixClient } from "@vector-im/matrix-bot-sdk";
+import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "openclaw/plugin-sdk";
 import type { CoreConfig } from "../types.js";
 import type { MatrixAuth, MatrixResolvedConfig } from "./types.js";
 import { getMatrixRuntime } from "../../runtime.js";
@@ -8,11 +9,55 @@ function clean(value?: string): string {
   return value?.trim() ?? "";
 }
 
+/**
+ * Resolve Matrix config for a given account.
+ * Default account uses top-level config + env vars.
+ * Named accounts merge from channels.matrix.accounts[accountId].
+ */
 export function resolveMatrixConfig(
   cfg: CoreConfig = getMatrixRuntime().config.loadConfig() as CoreConfig,
   env: NodeJS.ProcessEnv = process.env,
+  accountId?: string | null,
 ): MatrixResolvedConfig {
+  const normalized = normalizeAccountId(accountId);
   const matrix = cfg.channels?.matrix ?? {};
+
+  // For non-default accounts, check accounts config first
+  if (normalized !== DEFAULT_ACCOUNT_ID) {
+    const accounts = matrix.accounts;
+    const override =
+      accounts?.[normalized] ??
+      (accounts
+        ? Object.entries(accounts).find(([k]) => normalizeAccountId(k) === normalized)?.[1]
+        : undefined);
+
+    if (override) {
+      const homeserver =
+        clean(override.homeserver) || clean(matrix.homeserver) || clean(env.MATRIX_HOMESERVER);
+      const userId = clean(override.userId) || clean(matrix.userId);
+      const accessToken = clean(override.accessToken) || undefined;
+      const password = clean(override.password) || undefined;
+      const deviceName = clean(override.deviceName) || clean(matrix.deviceName) || undefined;
+      const initialSyncLimit =
+        typeof override.initialSyncLimit === "number"
+          ? Math.max(0, Math.floor(override.initialSyncLimit))
+          : typeof matrix.initialSyncLimit === "number"
+            ? Math.max(0, Math.floor(matrix.initialSyncLimit))
+            : undefined;
+      const encryption = override.encryption ?? matrix.encryption ?? false;
+      return {
+        homeserver,
+        userId,
+        accessToken,
+        password,
+        deviceName,
+        initialSyncLimit,
+        encryption,
+      };
+    }
+  }
+
+  // Default account: top-level config + env vars
   const homeserver = clean(matrix.homeserver) || clean(env.MATRIX_HOMESERVER);
   const userId = clean(matrix.userId) || clean(env.MATRIX_USER_ID);
   const accessToken = clean(matrix.accessToken) || clean(env.MATRIX_ACCESS_TOKEN) || undefined;
@@ -37,10 +82,12 @@ export function resolveMatrixConfig(
 export async function resolveMatrixAuth(params?: {
   cfg?: CoreConfig;
   env?: NodeJS.ProcessEnv;
+  accountId?: string | null;
 }): Promise<MatrixAuth> {
   const cfg = params?.cfg ?? (getMatrixRuntime().config.loadConfig() as CoreConfig);
   const env = params?.env ?? process.env;
-  const resolved = resolveMatrixConfig(cfg, env);
+  const accountId = params?.accountId;
+  const resolved = resolveMatrixConfig(cfg, env, accountId);
   if (!resolved.homeserver) {
     throw new Error("Matrix homeserver is required (matrix.homeserver)");
   }
@@ -52,7 +99,7 @@ export async function resolveMatrixAuth(params?: {
     touchMatrixCredentials,
   } = await import("../credentials.js");
 
-  const cached = loadMatrixCredentials(env);
+  const cached = loadMatrixCredentials(env, accountId);
   const cachedCredentials =
     cached &&
     credentialsMatchConfig(cached, {
@@ -72,13 +119,16 @@ export async function resolveMatrixAuth(params?: {
       const whoami = await tempClient.getUserId();
       userId = whoami;
       // Save the credentials with the fetched userId
-      saveMatrixCredentials({
-        homeserver: resolved.homeserver,
-        userId,
-        accessToken: resolved.accessToken,
-      });
+      saveMatrixCredentials(
+        {
+          homeserver: resolved.homeserver,
+          userId,
+          accessToken: resolved.accessToken,
+        },
+        accountId,
+      );
     } else if (cachedCredentials && cachedCredentials.accessToken === resolved.accessToken) {
-      touchMatrixCredentials(env);
+      touchMatrixCredentials(env, accountId);
     }
     return {
       homeserver: resolved.homeserver,
@@ -91,7 +141,7 @@ export async function resolveMatrixAuth(params?: {
   }
 
   if (cachedCredentials) {
-    touchMatrixCredentials(env);
+    touchMatrixCredentials(env, accountId);
     return {
       homeserver: cachedCredentials.homeserver,
       userId: cachedCredentials.userId,
@@ -120,7 +170,7 @@ export async function resolveMatrixAuth(params?: {
       type: "m.login.password",
       identifier: { type: "m.id.user", user: resolved.userId },
       password: resolved.password,
-      initial_device_display_name: resolved.deviceName ?? "OpenClaw Gateway",
+      initial_device_display_name: resolved.deviceName ?? "Clawdbot Gateway",
     }),
   });
 
@@ -149,12 +199,15 @@ export async function resolveMatrixAuth(params?: {
     encryption: resolved.encryption,
   };
 
-  saveMatrixCredentials({
-    homeserver: auth.homeserver,
-    userId: auth.userId,
-    accessToken: auth.accessToken,
-    deviceId: login.device_id,
-  });
+  saveMatrixCredentials(
+    {
+      homeserver: auth.homeserver,
+      userId: auth.userId,
+      accessToken: auth.accessToken,
+      deviceId: login.device_id,
+    },
+    accountId,
+  );
 
   return auth;
 }

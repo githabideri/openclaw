@@ -1,5 +1,6 @@
 import type { MatrixClient } from "@vector-im/matrix-bot-sdk";
 import { LogService } from "@vector-im/matrix-bot-sdk";
+import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "openclaw/plugin-sdk";
 import type { CoreConfig } from "../types.js";
 import type { MatrixAuth } from "./types.js";
 import { resolveMatrixAuth } from "./config.js";
@@ -13,9 +14,10 @@ type SharedMatrixClientState = {
   cryptoReady: boolean;
 };
 
-let sharedClientState: SharedMatrixClientState | null = null;
-let sharedClientPromise: Promise<SharedMatrixClientState> | null = null;
-let sharedClientStartPromise: Promise<void> | null = null;
+/** Map of account ID -> shared client state. */
+const sharedClients = new Map<string, SharedMatrixClientState>();
+const sharedClientPromises = new Map<string, Promise<SharedMatrixClientState>>();
+const sharedClientStartPromises = new Map<string, Promise<void>>();
 
 function buildSharedClientKey(auth: MatrixAuth, accountId?: string | null): string {
   return [
@@ -25,6 +27,10 @@ function buildSharedClientKey(auth: MatrixAuth, accountId?: string | null): stri
     auth.encryption ? "e2ee" : "plain",
     accountId ?? DEFAULT_ACCOUNT_KEY,
   ].join("|");
+}
+
+function normalizeSlotId(accountId?: string | null): string {
+  return normalizeAccountId(accountId);
 }
 
 async function createSharedMatrixClient(params: {
@@ -49,19 +55,19 @@ async function createSharedMatrixClient(params: {
 }
 
 async function ensureSharedClientStarted(params: {
+  slotId: string;
   state: SharedMatrixClientState;
   timeoutMs?: number;
   initialSyncLimit?: number;
   encryption?: boolean;
 }): Promise<void> {
-  if (params.state.started) {
+  if (params.state.started) return;
+  const existingPromise = sharedClientStartPromises.get(params.slotId);
+  if (existingPromise) {
+    await existingPromise;
     return;
   }
-  if (sharedClientStartPromise) {
-    await sharedClientStartPromise;
-    return;
-  }
-  sharedClientStartPromise = (async () => {
+  const startPromise = (async () => {
     const client = params.state.client;
 
     // Initialize crypto if enabled
@@ -80,10 +86,11 @@ async function ensureSharedClientStarted(params: {
     await client.start();
     params.state.started = true;
   })();
+  sharedClientStartPromises.set(params.slotId, startPromise);
   try {
-    await sharedClientStartPromise;
+    await startPromise;
   } finally {
-    sharedClientStartPromise = null;
+    sharedClientStartPromises.delete(params.slotId);
   }
 }
 
@@ -97,27 +104,36 @@ export async function resolveSharedMatrixClient(
     accountId?: string | null;
   } = {},
 ): Promise<MatrixClient> {
-  const auth = params.auth ?? (await resolveMatrixAuth({ cfg: params.cfg, env: params.env }));
+  const slotId = normalizeSlotId(params.accountId);
+  const auth =
+    params.auth ??
+    (await resolveMatrixAuth({ cfg: params.cfg, env: params.env, accountId: params.accountId }));
   const key = buildSharedClientKey(auth, params.accountId);
   const shouldStart = params.startClient !== false;
 
-  if (sharedClientState?.key === key) {
+  // Check existing state for this slot
+  const existingState = sharedClients.get(slotId);
+  if (existingState?.key === key) {
     if (shouldStart) {
       await ensureSharedClientStarted({
-        state: sharedClientState,
+        slotId,
+        state: existingState,
         timeoutMs: params.timeoutMs,
         initialSyncLimit: auth.initialSyncLimit,
         encryption: auth.encryption,
       });
     }
-    return sharedClientState.client;
+    return existingState.client;
   }
 
-  if (sharedClientPromise) {
-    const pending = await sharedClientPromise;
+  // Check if there's a pending creation for this slot
+  const pendingPromise = sharedClientPromises.get(slotId);
+  if (pendingPromise) {
+    const pending = await pendingPromise;
     if (pending.key === key) {
       if (shouldStart) {
         await ensureSharedClientStarted({
+          slotId,
           state: pending,
           timeoutMs: params.timeoutMs,
           initialSyncLimit: auth.initialSyncLimit,
@@ -126,21 +142,30 @@ export async function resolveSharedMatrixClient(
       }
       return pending.client;
     }
+    // Key changed; stop old client
     pending.client.stop();
-    sharedClientState = null;
-    sharedClientPromise = null;
+    sharedClients.delete(slotId);
+    sharedClientPromises.delete(slotId);
   }
 
-  sharedClientPromise = createSharedMatrixClient({
+  // Stop existing client for this slot if key changed
+  if (existingState) {
+    existingState.client.stop();
+    sharedClients.delete(slotId);
+  }
+
+  const createPromise = createSharedMatrixClient({
     auth,
     timeoutMs: params.timeoutMs,
     accountId: params.accountId,
   });
+  sharedClientPromises.set(slotId, createPromise);
   try {
-    const created = await sharedClientPromise;
-    sharedClientState = created;
+    const created = await createPromise;
+    sharedClients.set(slotId, created);
     if (shouldStart) {
       await ensureSharedClientStarted({
+        slotId,
         state: created,
         timeoutMs: params.timeoutMs,
         initialSyncLimit: auth.initialSyncLimit,
@@ -149,7 +174,7 @@ export async function resolveSharedMatrixClient(
     }
     return created.client;
   } finally {
-    sharedClientPromise = null;
+    sharedClientPromises.delete(slotId);
   }
 }
 
@@ -158,13 +183,34 @@ export async function waitForMatrixSync(_params: {
   timeoutMs?: number;
   abortSignal?: AbortSignal;
 }): Promise<void> {
-  // @vector-im/matrix-bot-sdk handles sync internally in start()
+  // matrix-bot-sdk handles sync internally in start()
   // This is kept for API compatibility but is essentially a no-op now
 }
 
-export function stopSharedClient(): void {
-  if (sharedClientState) {
-    sharedClientState.client.stop();
-    sharedClientState = null;
+/**
+ * Stop a shared client by account ID, or all clients if no account specified.
+ */
+export function stopSharedClient(accountId?: string | null): void {
+  if (accountId !== undefined && accountId !== null) {
+    const slotId = normalizeSlotId(accountId);
+    const state = sharedClients.get(slotId);
+    if (state) {
+      state.client.stop();
+      sharedClients.delete(slotId);
+    }
+    return;
   }
+  // Stop all clients (backward compat for existing callers)
+  for (const [slotId, state] of sharedClients) {
+    state.client.stop();
+    sharedClients.delete(slotId);
+  }
+}
+
+/**
+ * Get the shared client for a specific account if it exists.
+ */
+export function getSharedMatrixClient(accountId?: string | null): MatrixClient | null {
+  const slotId = normalizeSlotId(accountId);
+  return sharedClients.get(slotId)?.client ?? null;
 }

@@ -1,6 +1,6 @@
 import type { LocationMessageEventContent, MatrixClient } from "@vector-im/matrix-bot-sdk";
 import {
-  createReplyPrefixOptions,
+  createReplyPrefixContext,
   createTypingCallbacks,
   formatAllowlistMatchMeta,
   logInboundDrop,
@@ -23,9 +23,9 @@ import {
   sendTypingMatrix,
 } from "../send.js";
 import {
-  normalizeMatrixAllowList,
   resolveMatrixAllowListMatch,
   resolveMatrixAllowListMatches,
+  normalizeAllowListLower,
 } from "./allowlist.js";
 import { resolveMatrixLocation, type MatrixLocationPayload } from "./location.js";
 import { downloadMatrixMedia } from "./media.js";
@@ -35,13 +35,37 @@ import { resolveMatrixRoomConfig } from "./rooms.js";
 import { resolveMatrixThreadRootId, resolveMatrixThreadTarget } from "./threads.js";
 import { EventType, RelationType } from "./types.js";
 
+/**
+ * Collect userIds of other configured Matrix accounts (not self).
+ * Used to skip messages that explicitly mention a different account.
+ */
+function resolveOtherAccountUserIds(cfg: CoreConfig, selfUserId: string): string[] {
+  const accounts = (cfg.channels as any)?.matrix?.accounts;
+  if (!accounts || typeof accounts !== "object") return [];
+  const selfLower = selfUserId.toLowerCase();
+  const result: string[] = [];
+  // Include the default account userId
+  const defaultUserId = (cfg.channels as any)?.matrix?.userId;
+  if (defaultUserId && defaultUserId.toLowerCase() !== selfLower) {
+    result.push(defaultUserId.toLowerCase());
+  }
+  // Include all extra account userIds
+  for (const [, acct] of Object.entries(accounts)) {
+    const uid = (acct as any)?.userId;
+    if (uid && uid.toLowerCase() !== selfLower) {
+      result.push(uid.toLowerCase());
+    }
+  }
+  return result;
+}
+
 export type MatrixMonitorHandlerParams = {
   client: MatrixClient;
   core: {
     logging: {
       shouldLogVerbose: () => boolean;
     };
-    channel: (typeof import("openclaw/plugin-sdk"))["channel"];
+    channel: (typeof import("clawdbot/plugin-sdk"))["channel"];
     system: {
       enqueueSystemEvent: (
         text: string,
@@ -63,7 +87,7 @@ export type MatrixMonitorHandlerParams = {
       : Record<string, unknown> | undefined
     : Record<string, unknown> | undefined;
   mentionRegexes: ReturnType<
-    (typeof import("openclaw/plugin-sdk"))["channel"]["mentions"]["buildMentionRegexes"]
+    (typeof import("clawdbot/plugin-sdk"))["channel"]["mentions"]["buildMentionRegexes"]
   >;
   groupPolicy: "open" | "allowlist" | "disabled";
   replyToMode: ReplyToMode;
@@ -74,6 +98,7 @@ export type MatrixMonitorHandlerParams = {
   mediaMaxBytes: number;
   startupMs: number;
   startupGraceMs: number;
+  accountId?: string | null;
   directTracker: {
     isDirectMessage: (params: {
       roomId: string;
@@ -116,7 +141,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
     try {
       const eventType = event.type;
       if (eventType === EventType.RoomMessageEncrypted) {
-        // Encrypted messages are decrypted automatically by @vector-im/matrix-bot-sdk with crypto enabled
+        // Encrypted messages are decrypted automatically by matrix-bot-sdk with crypto enabled
         return;
       }
 
@@ -125,23 +150,15 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       const isLocationEvent =
         eventType === EventType.Location ||
         (eventType === EventType.RoomMessage && locationContent.msgtype === EventType.Location);
-      if (eventType !== EventType.RoomMessage && !isPollEvent && !isLocationEvent) {
-        return;
-      }
+      if (eventType !== EventType.RoomMessage && !isPollEvent && !isLocationEvent) return;
       logVerboseMessage(
         `matrix: room.message recv room=${roomId} type=${eventType} id=${event.event_id ?? "unknown"}`,
       );
-      if (event.unsigned?.redacted_because) {
-        return;
-      }
+      if (event.unsigned?.redacted_because) return;
       const senderId = event.sender;
-      if (!senderId) {
-        return;
-      }
+      if (!senderId) return;
       const selfUserId = await client.getUserId();
-      if (senderId === selfUserId) {
-        return;
-      }
+      if (senderId === selfUserId) return;
       const eventTs = event.origin_server_ts;
       const eventAge = event.unsigned?.age;
       if (typeof eventTs === "number" && eventTs < startupMs - startupGraceMs) {
@@ -186,9 +203,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
 
       const relates = content["m.relates_to"];
       if (relates && "rel_type" in relates) {
-        if (relates.rel_type === RelationType.Replace) {
-          return;
-        }
+        if (relates.rel_type === RelationType.Replace) return;
       }
 
       const isDirectMessage = await directTracker.isDirectMessage({
@@ -198,9 +213,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       });
       const isRoom = !isDirectMessage;
 
-      if (isRoom && groupPolicy === "disabled") {
-        return;
-      }
+      if (isRoom && groupPolicy === "disabled") return;
 
       const roomConfigInfo = isRoom
         ? resolveMatrixRoomConfig({
@@ -236,19 +249,21 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       const storeAllowFrom = await core.channel.pairing
         .readAllowFromStore("matrix")
         .catch(() => []);
-      const effectiveAllowFrom = normalizeMatrixAllowList([...allowFrom, ...storeAllowFrom]);
+      const effectiveAllowFrom = normalizeAllowListLower([...allowFrom, ...storeAllowFrom]);
       const groupAllowFrom = cfg.channels?.matrix?.groupAllowFrom ?? [];
-      const effectiveGroupAllowFrom = normalizeMatrixAllowList(groupAllowFrom);
+      const effectiveGroupAllowFrom = normalizeAllowListLower([
+        ...groupAllowFrom,
+        ...storeAllowFrom,
+      ]);
       const groupAllowConfigured = effectiveGroupAllowFrom.length > 0;
 
       if (isDirectMessage) {
-        if (!dmEnabled || dmPolicy === "disabled") {
-          return;
-        }
+        if (!dmEnabled || dmPolicy === "disabled") return;
         if (dmPolicy !== "open") {
           const allowMatch = resolveMatrixAllowListMatch({
             allowList: effectiveAllowFrom,
             userId: senderId,
+            userName: senderName,
           });
           const allowMatchMeta = formatAllowlistMatchMeta(allowMatch);
           if (!allowMatch.allowed) {
@@ -266,12 +281,12 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
                   await sendMessageMatrix(
                     `room:${roomId}`,
                     [
-                      "OpenClaw: access not configured.",
+                      "Clawdbot: access not configured.",
                       "",
                       `Pairing code: ${code}`,
                       "",
                       "Ask the bot owner to approve with:",
-                      "openclaw pairing approve matrix <code>",
+                      "clawdbot pairing approve matrix <code>",
                     ].join("\n"),
                     { client },
                   );
@@ -293,8 +308,9 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       const roomUsers = roomConfig?.users ?? [];
       if (isRoom && roomUsers.length > 0) {
         const userMatch = resolveMatrixAllowListMatch({
-          allowList: normalizeMatrixAllowList(roomUsers),
+          allowList: normalizeAllowListLower(roomUsers),
           userId: senderId,
+          userName: senderName,
         });
         if (!userMatch.allowed) {
           logVerboseMessage(
@@ -309,6 +325,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         const groupAllowMatch = resolveMatrixAllowListMatch({
           allowList: effectiveGroupAllowFrom,
           userId: senderId,
+          userName: senderName,
         });
         if (!groupAllowMatch.allowed) {
           logVerboseMessage(
@@ -363,9 +380,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       }
 
       const bodyText = rawBody || media?.placeholder || "";
-      if (!bodyText) {
-        return;
-      }
+      if (!bodyText) return;
 
       const { wasMentioned, hasExplicitMention } = resolveMentions({
         content,
@@ -381,18 +396,21 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       const senderAllowedForCommands = resolveMatrixAllowListMatches({
         allowList: effectiveAllowFrom,
         userId: senderId,
+        userName: senderName,
       });
       const senderAllowedForGroup = groupAllowConfigured
         ? resolveMatrixAllowListMatches({
             allowList: effectiveGroupAllowFrom,
             userId: senderId,
+            userName: senderName,
           })
         : false;
       const senderAllowedForRoomUsers =
         isRoom && roomUsers.length > 0
           ? resolveMatrixAllowListMatches({
-              allowList: normalizeMatrixAllowList(roomUsers),
+              allowList: normalizeAllowListLower(roomUsers),
               userId: senderId,
+              userName: senderName,
             })
           : false;
       const hasControlCommandInMessage = core.channel.text.hasControlCommand(bodyText, cfg);
@@ -434,6 +452,29 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         commandAuthorized &&
         hasControlCommandInMessage;
       const canDetectMention = mentionRegexes.length > 0 || hasExplicitMention;
+
+      // Skip messages that explicitly mention another configured Matrix account
+      // but do NOT mention this account (prevents double-responses in shared rooms).
+      {
+        const mentionedUserIds: string[] = content?.["m.mentions"]?.user_ids ?? [];
+        const selfMentioned = mentionedUserIds.some(
+          (uid: string) => uid.toLowerCase() === selfUserId.toLowerCase(),
+        );
+        if (isRoom && !selfMentioned && !wasMentioned) {
+          const otherAccountUserIds = resolveOtherAccountUserIds(cfg, selfUserId);
+          const mentionsOtherAccount = mentionedUserIds.some((uid: string) =>
+            otherAccountUserIds.includes(uid.toLowerCase()),
+          );
+          if (mentionsOtherAccount) {
+            logger.info(
+              { roomId, reason: "mentions-other-account" },
+              "skipping: message targets another account",
+            );
+            return;
+          }
+        }
+      }
+
       if (isRoom && shouldRequireMention && !wasMentioned && !shouldBypassMention) {
         logger.info({ roomId, reason: "no-mention" }, "skipping room message");
         return;
@@ -446,12 +487,13 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         threadReplies,
         messageId,
         threadRootId,
-        isThreadRoot: false, // @vector-im/matrix-bot-sdk doesn't have this info readily available
+        isThreadRoot: false, // matrix-bot-sdk doesn't have this info readily available
       });
 
       const route = core.channel.routing.resolveAgentRoute({
         cfg,
         channel: "matrix",
+        accountId: params.accountId,
         peer: {
           kind: isDirectMessage ? "dm" : "channel",
           id: isDirectMessage ? senderId : roomId,
@@ -503,7 +545,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         MediaPath: media?.path,
         MediaType: media?.contentType,
         MediaUrl: media?.path,
-        ...locationPayload?.context,
+        ...(locationPayload?.context ?? {}),
         CommandAuthorized: commandAuthorized,
         CommandSource: "text" as const,
         OriginatingChannel: "matrix" as const,
@@ -579,12 +621,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         channel: "matrix",
         accountId: route.accountId,
       });
-      const { onModelSelected, ...prefixOptions } = createReplyPrefixOptions({
-        cfg,
-        agentId: route.agentId,
-        channel: "matrix",
-        accountId: route.accountId,
-      });
+      const prefixContext = createReplyPrefixContext({ cfg, agentId: route.agentId });
       const typingCallbacks = createTypingCallbacks({
         start: () => sendTypingMatrix(roomId, true, undefined, client),
         stop: () => sendTypingMatrix(roomId, false, undefined, client),
@@ -609,7 +646,8 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       });
       const { dispatcher, replyOptions, markDispatchIdle } =
         core.channel.reply.createReplyDispatcherWithTyping({
-          ...prefixOptions,
+          responsePrefix: prefixContext.responsePrefix,
+          responsePrefixContextProvider: prefixContext.responsePrefixContextProvider,
           humanDelay: core.channel.reply.resolveHumanDelayConfig(cfg, route.agentId),
           deliver: async (payload) => {
             await deliverMatrixReplies({
@@ -639,13 +677,11 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         replyOptions: {
           ...replyOptions,
           skillFilter: roomConfig?.skills,
-          onModelSelected,
+          onModelSelected: prefixContext.onModelSelected,
         },
       });
       markDispatchIdle();
-      if (!queuedFinal) {
-        return;
-      }
+      if (!queuedFinal) return;
       didSendReply = true;
       const finalCount = counts.final;
       logVerboseMessage(

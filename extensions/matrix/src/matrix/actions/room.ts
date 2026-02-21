@@ -9,9 +9,9 @@ export async function getMatrixMemberInfo(
   const { client, stopOnDone } = await resolveActionClient(opts);
   try {
     const roomId = opts.roomId ? await resolveMatrixRoomId(client, opts.roomId) : undefined;
-    // @vector-im/matrix-bot-sdk uses getUserProfile
+    // matrix-bot-sdk uses getUserProfile
     const profile = await client.getUserProfile(userId);
-    // Note: @vector-im/matrix-bot-sdk doesn't have getRoom().getMember() like matrix-js-sdk
+    // Note: matrix-bot-sdk doesn't have getRoom().getMember() like matrix-js-sdk
     // We'd need to fetch room state separately if needed
     return {
       userId,
@@ -25,9 +25,7 @@ export async function getMatrixMemberInfo(
       roomId: roomId ?? null,
     };
   } finally {
-    if (stopOnDone) {
-      client.stop();
-    }
+    if (stopOnDone) client.stop();
   }
 }
 
@@ -35,7 +33,7 @@ export async function getMatrixRoomInfo(roomId: string, opts: MatrixActionClient
   const { client, stopOnDone } = await resolveActionClient(opts);
   try {
     const resolvedRoom = await resolveMatrixRoomId(client, roomId);
-    // @vector-im/matrix-bot-sdk uses getRoomState for state events
+    // matrix-bot-sdk uses getRoomState for state events
     let name: string | null = null;
     let topic: string | null = null;
     let canonicalAlias: string | null = null;
@@ -78,8 +76,6 @@ export async function getMatrixRoomInfo(roomId: string, opts: MatrixActionClient
       memberCount,
     };
   } finally {
-    if (stopOnDone) {
-      client.stop();
-    }
+    if (stopOnDone) client.stop();
   }
 }

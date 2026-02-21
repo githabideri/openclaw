@@ -10,25 +10,12 @@ function normalizeTarget(raw: string): string {
 }
 
 export function normalizeThreadId(raw?: string | number | null): string | null {
-  if (raw === undefined || raw === null) {
-    return null;
-  }
+  if (raw === undefined || raw === null) return null;
   const trimmed = String(raw).trim();
   return trimmed ? trimmed : null;
 }
 
-// Size-capped to prevent unbounded growth (#4948)
-const MAX_DIRECT_ROOM_CACHE_SIZE = 1024;
 const directRoomCache = new Map<string, string>();
-function setDirectRoomCached(key: string, value: string): void {
-  directRoomCache.set(key, value);
-  if (directRoomCache.size > MAX_DIRECT_ROOM_CACHE_SIZE) {
-    const oldest = directRoomCache.keys().next().value;
-    if (oldest !== undefined) {
-      directRoomCache.delete(oldest);
-    }
-  }
-}
 
 async function persistDirectRoom(
   client: MatrixClient,
@@ -37,15 +24,15 @@ async function persistDirectRoom(
 ): Promise<void> {
   let directContent: MatrixDirectAccountData | null = null;
   try {
-    directContent = await client.getAccountData(EventType.Direct);
+    directContent = (await client.getAccountData(
+      EventType.Direct,
+    )) as MatrixDirectAccountData | null;
   } catch {
     // Ignore fetch errors and fall back to an empty map.
   }
   const existing = directContent && !Array.isArray(directContent) ? directContent : {};
   const current = Array.isArray(existing[userId]) ? existing[userId] : [];
-  if (current[0] === roomId) {
-    return;
-  }
+  if (current[0] === roomId) return;
   const next = [roomId, ...current.filter((id) => id !== roomId)];
   try {
     await client.setAccountData(EventType.Direct, {
@@ -64,16 +51,16 @@ async function resolveDirectRoomId(client: MatrixClient, userId: string): Promis
   }
 
   const cached = directRoomCache.get(trimmed);
-  if (cached) {
-    return cached;
-  }
+  if (cached) return cached;
 
   // 1) Fast path: use account data (m.direct) for *this* logged-in user (the bot).
   try {
-    const directContent = await client.getAccountData(EventType.Direct);
+    const directContent = (await client.getAccountData(
+      EventType.Direct,
+    )) as MatrixDirectAccountData | null;
     const list = Array.isArray(directContent?.[trimmed]) ? directContent[trimmed] : [];
     if (list.length > 0) {
-      setDirectRoomCached(trimmed, list[0]);
+      directRoomCache.set(trimmed, list[0]);
       return list[0];
     }
   } catch {
@@ -92,12 +79,10 @@ async function resolveDirectRoomId(client: MatrixClient, userId: string): Promis
       } catch {
         continue;
       }
-      if (!members.includes(trimmed)) {
-        continue;
-      }
+      if (!members.includes(trimmed)) continue;
       // Prefer classic 1:1 rooms, but allow larger rooms if requested.
       if (members.length === 2) {
-        setDirectRoomCached(trimmed, roomId);
+        directRoomCache.set(trimmed, roomId);
         await persistDirectRoom(client, trimmed, roomId);
         return roomId;
       }
@@ -110,7 +95,7 @@ async function resolveDirectRoomId(client: MatrixClient, userId: string): Promis
   }
 
   if (fallbackRoom) {
-    setDirectRoomCached(trimmed, fallbackRoom);
+    directRoomCache.set(trimmed, fallbackRoom);
     await persistDirectRoom(client, trimmed, fallbackRoom);
     return fallbackRoom;
   }
